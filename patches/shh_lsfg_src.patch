@@ -1,0 +1,358 @@
+diff --git a/app/CMakeLists.txt b/app/CMakeLists.txt
+index f3eed1aa..a1109721 100644
+--- a/app/CMakeLists.txt
++++ b/app/CMakeLists.txt
+@@ -137,3 +137,15 @@ if(REXGLUE_PLATFORM_SWITCH)
+         VERSION "1.1"
+         ${SHH_ICON_ARG})
+ endif()
++
++# shh-nx LSFG (Me 20/12/2026): lsfg_switch (deko3d), cau hinh sdmc:/switch/shh-nx/lsfg.ini hoac sdmc:/config/lsfg/lsfg.ini
++option(SHH_LSFG "LSFG frame generation (lsfg_switch)" OFF)
++if(SHH_LSFG)
++  set(LSFG_SWITCH_VULKAN OFF CACHE BOOL "" FORCE)
++  set(LSFG_SWITCH_GL OFF CACHE BOOL "" FORCE)
++  add_subdirectory(/mnt/c/port/tools/lsfg/lsfg_switch ${CMAKE_BINARY_DIR}/lsfg_switch)
++  target_link_libraries(lsfg_switch PRIVATE rex::runtime)
++  target_link_libraries(shh_renut_gpu PRIVATE lsfg_switch)
++  target_compile_definitions(shh_renut_gpu PRIVATE SHH_LSFG=1)
++  target_link_libraries(shh PRIVATE lsfg_switch)
++endif()
+diff --git a/app/src/renut_engine/gpu/backend/present.cpp b/app/src/renut_engine/gpu/backend/present.cpp
+index 12a73e99..7f876288 100644
+--- a/app/src/renut_engine/gpu/backend/present.cpp
++++ b/app/src/renut_engine/gpu/backend/present.cpp
+@@ -35,6 +35,9 @@
+ #include "renut_engine/gpu/banjo_renut_capture.h"
+ #if defined(PLUME_DEKO3D)
+ #include <plume_deko3d.h>  // banjo-nx: banjo_renut_capture_raw's format check
++#if defined(SHH_LSFG)
++#include <lsfg_switch.h>
++#endif
+ #endif
+ 
+ // banjo-nx (2026-10-17, deko3d renderer tests): the captures copy the game's frame texture as it is (4-byte formats only,
+@@ -605,6 +608,161 @@ bool DiagTextureImageLocked(PresentImage &out) {
+   return true;
+ }
+ 
++#if defined(SHH_LSFG) && defined(PLUME_DEKO3D)
++// shh-nx LSFG v2 (Me 20/12/2026): moi luc chi giu 1 anh swapchain (giu 2 -> dkQueueAcquireImage fatal 2359-0001).
++// Khung co khung sinh: chep khung that sang anh rieng, blit khung sinh vao anh dang ve -> present (khung sinh);
++// roi xin anh moi, blit khung that vao bang cmdbuf rieng -> present (khung that). FIFO interval 1: moi anh 1 vblank.
++namespace lsfg_shh {
++LswDk *g = nullptr;
++uint32_t g_w = 0, g_h = 0;
++bool g_failed = false;
++uint64_t n_real = 0, n_gen = 0, n_skip = 0, n_err = 0;
++std::atomic<uint64_t> g_gen_total{0};  // tong khung LSFG da hien (Status Monitor)
++std::chrono::steady_clock::time_point t_log{};
++DkMemBlock real_mem = nullptr;
++DkImageLayout real_layout{};
++DkImage real_img{};
++uint32_t real_w = 0, real_h = 0;
++struct Cmd {
++  DkMemBlock mem = nullptr;
++  DkCmdBuf cb = nullptr;
++  DkFence fence{};
++  bool used = false;
++};
++Cmd cmds[2];
++uint32_t cmd_turn = 0;
++constexpr uint32_t kCmdMem = 64u << 10;
++constexpr uint32_t kInv = DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache;
++
++void Blit(DkCmdBuf cmd, const DkImage *src, uint32_t sw, uint32_t sh, const DkImage *dst, uint32_t dw, uint32_t dh) {
++  DkImageView sv, dv;
++  dkImageViewDefaults(&sv, src);
++  dkImageViewDefaults(&dv, dst);
++  DkImageRect sr{0, 0, 0, sw, sh, 1}, dr{0, 0, 0, dw, dh, 1};
++  dkCmdBufBlitImage(cmd, &sv, &sr, &dv, &dr, DkBlitFlag_FilterLinear, 0);
++}
++void Log() {
++  const auto now = std::chrono::steady_clock::now();
++  if (t_log.time_since_epoch().count() == 0) { t_log = now; return; }
++  if (now - t_log < std::chrono::seconds(10)) return;
++  const double sec = std::chrono::duration<double>(now - t_log).count();
++  REXLOG_INFO("[lsfg-dem] {:.1f} s: khung that {} ({:.1f} fps), LSFG hien {}, bo qua {}, loi {} -> hien thi {:.1f} fps", sec,
++              n_real, n_real / sec, n_gen, n_skip, n_err, (n_real + n_gen) / sec);
++  n_real = n_gen = n_skip = n_err = 0;
++  t_log = now;
++}
++bool EnsureReal(DkDevice dev, DkImageFormat fmt, uint32_t w, uint32_t h) {
++  if (real_mem && real_w == w && real_h == h) return true;
++  if (real_mem) { dkMemBlockDestroy(real_mem); real_mem = nullptr; }
++  DkImageLayoutMaker m;
++  dkImageLayoutMakerDefaults(&m, dev);
++  m.flags = DkImageFlags_Usage2DEngine;
++  m.format = fmt;
++  m.dimensions[0] = w;
++  m.dimensions[1] = h;
++  dkImageLayoutInitialize(&real_layout, &m);
++  const uint32_t align = std::max<uint32_t>(dkImageLayoutGetAlignment(&real_layout), DK_MEMBLOCK_ALIGNMENT);
++  const uint32_t size = (uint32_t(dkImageLayoutGetSize(&real_layout)) + align - 1) & ~(align - 1);
++  DkMemBlockMaker bm;
++  dkMemBlockMakerDefaults(&bm, dev, size);
++  bm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
++  real_mem = dkMemBlockCreate(&bm);
++  if (!real_mem) return false;
++  dkImageInitialize(&real_img, &real_layout, real_mem, 0);
++  real_w = w;
++  real_h = h;
++  return true;
++}
++bool EnsureCmds(DkDevice dev) {
++  if (cmds[0].cb) return true;
++  for (Cmd &c : cmds) {
++    DkMemBlockMaker bm;
++    dkMemBlockMakerDefaults(&bm, dev, kCmdMem);
++    bm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
++    c.mem = dkMemBlockCreate(&bm);
++    DkCmdBufMaker cm;
++    dkCmdBufMakerDefaults(&cm, dev);
++    c.cb = dkCmdBufCreate(&cm);
++    if (!c.mem || !c.cb) return false;
++  }
++  return true;
++}
++// Ghi vao cmd cua plume (sau khi khung that da ve vao back). true = back gio chua KHUNG SINH; PresentReal phai goi sau.
++bool Frame(VideoState &s, plume::RenderCommandList *cmd, plume::RenderTexture *back, uint32_t w, uint32_t h) {
++  if (g_failed || !lsw_config()->enabled) return false;
++  auto *dev = static_cast<plume::Deko3DDevice *>(s.device.get());
++  if (g && (g_w != w || g_h != h)) {
++    dkQueueWaitIdle(dev->queue);
++    lsw_dk_destroy(g);
++    g = nullptr;
++  }
++  if (!g) {
++    char err[256] = {};
++    lsw_set_docked(h > 720);
++    g = lsw_dk_create(dev->dk, w, h, err, sizeof err);
++    if (!g || !EnsureCmds(dev->dk)) {
++      g_failed = true;
++      REXLOG_ERROR("[lsfg-shh] tat (khong tao duoc generator): {}", err);
++      return false;
++    }
++    g_w = w;
++    g_h = h;
++    REXLOG_INFO("[lsfg-shh] v2 generator {}x{} cho man {}x{}", lsw_dk_width(g), lsw_dk_height(g), w, h);
++  }
++  const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++  const LswPlan p = lsw_schedule(now, true, true);
++  ++n_real;
++  if (p.reset_history) lsw_dk_reset(g);
++  if (p.passthrough || !p.update_history) { ++n_skip; Log(); return false; }
++  auto *bt = static_cast<plume::Deko3DTexture *>(back);
++  DkCmdBuf dk = static_cast<plume::Deko3DCommandList *>(cmd)->cmd;
++  dkCmdBufBarrier(dk, DkBarrier_Full, kInv);
++  Blit(dk, &bt->image, w, h, lsw_dk_input(g), lsw_dk_width(g), lsw_dk_height(g));
++  dkCmdBufBarrier(dk, DkBarrier_Full, kInv);
++  lsw_dk_record(g, dk);
++  dkCmdBufBarrier(dk, DkBarrier_Full, kInv | DkInvalidateFlags_Shader | DkInvalidateFlags_Descriptors);
++  bool gen = false;
++  if (lsw_dk_ready(g) && p.count > 0) {
++    if (EnsureReal(dev->dk, bt->format, w, h)) {
++      Blit(dk, &bt->image, w, h, &real_img, w, h);        // giu khung that
++      dkCmdBufBarrier(dk, DkBarrier_Full, kInv);
++      Blit(dk, lsw_dk_generated(g, 0), lsw_dk_width(g), lsw_dk_height(g), &bt->image, w, h);  // khung sinh vao back
++      dkCmdBufBarrier(dk, DkBarrier_Full, kInv);
++      gen = true;
++    } else {
++      ++n_err;
++    }
++  }
++  Log();
++  return gen;
++}
++// Sau khi da present khung sinh: xin anh moi, chep khung that vao, present.
++void PresentReal(VideoState &s) {
++  auto *dev = static_cast<plume::Deko3DDevice *>(s.device.get());
++  uint32_t idx = 0;
++  if (!s.swap_chain->acquireTexture(nullptr, &idx)) { ++n_err; return; }
++  Cmd &c = cmds[cmd_turn];
++  cmd_turn ^= 1u;
++  if (c.used) dkFenceWait(&c.fence, -1);
++  dkCmdBufClear(c.cb);
++  dkCmdBufAddMemory(c.cb, c.mem, 0, kCmdMem);
++  auto *t = static_cast<plume::Deko3DTexture *>(s.swap_chain->getTexture(idx));
++  dkCmdBufBarrier(c.cb, DkBarrier_Full, kInv);
++  Blit(c.cb, &real_img, real_w, real_h, &t->image, real_w, real_h);
++  dkCmdBufBarrier(c.cb, DkBarrier_Full, kInv);
++  dkCmdBufSignalFence(c.cb, &c.fence, false);
++  DkCmdList list = dkCmdBufFinishList(c.cb);
++  dkQueueSubmitCommands(dev->queue, list);
++  c.used = true;
++  s.swap_chain->present(idx, nullptr, 0);
++  ++n_gen;
++  g_gen_total.fetch_add(1, std::memory_order_relaxed);
++}
++}  // namespace lsfg_shh
++// switch_saltynx.cpp (weak) doc so nay de overlay hien "that/hien thi"
++extern "C" uint64_t lsw_extra_presented(void) { return lsfg_shh::g_gen_total.load(std::memory_order_relaxed); }
++#endif
++
+ // Records the back-buffer pass and presents. Caller holds s.mutex.
+ void PresentLocked(VideoState &s, const PresentImage *image) {
+   // Logs, once, why the GPU stopped if an earlier submission faulted.
+@@ -683,6 +841,10 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
+   cmd->setFramebuffer(nullptr);
+   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                 plume::RenderTextureBarrier(back, plume::RenderTextureLayout::PRESENT));
++  bool lsfg_gen = false;
++#if defined(SHH_LSFG) && defined(PLUME_DEKO3D)
++  lsfg_gen = lsfg_shh::Frame(s, cmd, back, out_w, out_h);
++#endif
+ 
+   plume::RenderCommandSemaphore *present_semaphore = s.present_semaphores[image_index].get();
+   detail::SubmitAndAdvance(s, acquire, present_semaphore);
+@@ -692,6 +854,10 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
+     // With vsync the present can hold until the display takes a frame.
+     render_thread::WaitScope wait;
+     presented = s.swap_chain->present(image_index, waits, 1);
++#if defined(SHH_LSFG) && defined(PLUME_DEKO3D)
++    if (presented && lsfg_gen)
++      lsfg_shh::PresentReal(s);  // khung sinh vua hien; gio khung that
++#endif
+   }
+   if (!presented)
+     s.resize_requested.store(true, std::memory_order_release);
+diff --git a/app/src/renut_engine/gpu/backend/video.cpp b/app/src/renut_engine/gpu/backend/video.cpp
+index 295872dd..13fb0ba6 100644
+--- a/app/src/renut_engine/gpu/backend/video.cpp
++++ b/app/src/renut_engine/gpu/backend/video.cpp
+@@ -34,6 +34,9 @@
+ #include "renut_engine/gpu/render/pipeline.h"
+ #include "renut_engine/gpu/backend/render_thread.h"
+ #include "renut_engine/gpu/backend/video_internal.h"
++#if defined(SHH_LSFG)
++#include <lsfg_switch.h>
++#endif
+ #include "renut_engine/gpu/banjo_renut_tuning.h"
+ #include "renut_engine/gpu/banjo_renut_record.h"  // banjo-nx (package 28b): banjo_renut_record_worker
+ #include <rex/frame_latency.h>  // banjo-nx (2026-10-20): the latency probe's "input -> GPU done"
+@@ -997,7 +1000,11 @@ bool Video::CreateHostDevice() {
+   // sa2-nx (2026-10-20, sa2_renut_double_buffer): two images, so a finished frame is shown at the next refresh instead
+   // of queueing behind one already waiting for it; a frame that misses a refresh then waits a whole one.
+   static const bool double_buffer = REXCVAR_GET(sa2_renut_double_buffer);
+-  const uint32_t images = double_buffer ? 2u : kFramesInFlight + 1;
++  uint32_t images = double_buffer ? 2u : kFramesInFlight + 1;
++#if defined(SHH_LSFG)
++  if (lsw_config()->enabled && !double_buffer)
++    images += 1;  // shh-nx LSFG: 2 anh moi khung (sinh + that)
++#endif
+   plume::RenderSwapChainDesc swap_desc(render_window, kSwapChainFormat, images, false, kFramesInFlight);
+   RGPU_INFO("Swapchain: {} images{}", images, double_buffer ? " (sa2_renut_double_buffer)" : "");
+   s.swap_chain = s.queue->createSwapChain(swap_desc);
+diff --git a/app/src/renut_engine/gpu/banjo_renut_deko3d.cpp b/app/src/renut_engine/gpu/banjo_renut_deko3d.cpp
+index d1ecbff8..c1461339 100644
+--- a/app/src/renut_engine/gpu/banjo_renut_deko3d.cpp
++++ b/app/src/renut_engine/gpu/banjo_renut_deko3d.cpp
+@@ -1,5 +1,8 @@
+ // banjo-nx (2026-10-17): Renut's renderer on plume's deko3d back end (banjo_renut_deko3d.h, docs/deko3d-renderer.md).
+ #include "renut_engine/gpu/banjo_renut_deko3d.h"
++#if defined(SHH_LSFG)
++#include <lsfg_switch.h>
++#endif
+ 
+ #include <algorithm>
+ #include <cinttypes>
+@@ -335,6 +338,17 @@ void InstallShaderCache() {
+   // The uam thread on the background compile core, below the game's threads (2026-10-18).
+   options.compileCore = Deko3DCompileCore();
+   options.compilePriority = Deko3DCompilePriority();
++#if defined(SHH_LSFG)
++  // shh-nx LSFG (Me 20/12/2026): doc ini som, truoc khi tao device/swapchain
++  lsw_set_port_folder("sdmc:/switch/shh-nx");
++  if (lsw_load_config("sdmc:/switch/shh-nx/lsfg.ini") != 0) lsw_load_config(nullptr);
++  if (lsw_config()->enabled) {
++    options.swapchainUncompressed = true;
++    options.computeJobs = 512;
++    REXLOG_INFO("[lsfg-shh] bat: x{} flow 1/{} {} cao cam tay {}", lsw_config()->multiplier, lsw_config()->flow,
++                lsw_config()->performance ? "Performance" : "Quality", lsw_config()->height_handheld);
++  }
++#endif
+   plume::Deko3DSetOptions(options);
+   LoadCache();
+   plume::SetDeko3DShaderCache(
+diff --git a/app/thirdparty/plume/plume_deko3d.cpp b/app/thirdparty/plume/plume_deko3d.cpp
+index 2e9ecae4..89f38912 100644
+--- a/app/thirdparty/plume/plume_deko3d.cpp
++++ b/app/thirdparty/plume/plume_deko3d.cpp
+@@ -836,6 +836,10 @@ namespace plume {
+         // Scratch (local) memory per warp: Renut's biggest vertex shaders need 32 KB (uam's DKSH headers; 81 of the 4,881
+         // need some), variants maybe more: 64 KB a warp (about 8 MB for the GPU's warps).
+         qm.perWarpScratchMemorySize = 64u << 10;
++        if (g_deko3dOptions.computeJobs) {
++            qm.maxConcurrentComputeJobs = g_deko3dOptions.computeJobs;  // shh-nx LSFG
++            logf("queue: %u compute jobs (LSFG)", g_deko3dOptions.computeJobs);
++        }
+         perWarpScratch = qm.perWarpScratchMemorySize;
+         queue = dkQueueCreate(&qm);
+         if (!queue) {
+diff --git a/app/thirdparty/plume/plume_deko3d.h b/app/thirdparty/plume/plume_deko3d.h
+index 3570fe81..d6922812 100644
+--- a/app/thirdparty/plume/plume_deko3d.h
++++ b/app/thirdparty/plume/plume_deko3d.h
+@@ -688,6 +688,9 @@ namespace plume {
+         // waits for the work before it but keeps the texture cache: only a read after a write needs it invalidated,
+         // and that read's own transition does it.
+         bool leanBarriers = false;
++        // shh-nx LSFG (Me 20/12/2026): swapchain khong nen (blit khung sinh vao anh nen treo GPU) + du compute jobs
++        bool swapchainUncompressed = false;
++        uint32_t computeJobs = 0;
+     };
+     void Deko3DSetOptions(const Deko3DOptions &options);
+     // banjo-nx (2026-10-19, render-thread proposal 13): read inline (barriers() reads it per call).
+diff --git a/app/thirdparty/plume/plume_deko3d_commands.cpp b/app/thirdparty/plume/plume_deko3d_commands.cpp
+index e1853a03..3fa7c14a 100644
+--- a/app/thirdparty/plume/plume_deko3d_commands.cpp
++++ b/app/thirdparty/plume/plume_deko3d_commands.cpp
+@@ -1316,7 +1316,8 @@ namespace plume {
+             t->ownsMemory = false;
+             DkImageLayoutMaker m;
+             dkImageLayoutMakerDefaults(&m, device->dk);
+-            m.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_HwCompression | DkImageFlags_Usage2DEngine;
++            m.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine |
++                      (g_deko3dOptions.swapchainUncompressed ? 0u : uint32_t(DkImageFlags_HwCompression));  // shh-nx LSFG
+             m.format = format;
+             m.dimensions[0] = w;
+             m.dimensions[1] = h;
+diff --git a/sdk/src/ui/switch_saltynx.cpp b/sdk/src/ui/switch_saltynx.cpp
+index d95c26e5..acc43eae 100644
+--- a/sdk/src/ui/switch_saltynx.cpp
++++ b/sdk/src/ui/switch_saltynx.cpp
+@@ -22,6 +22,9 @@
+ 
+ #include "rex/ui/switch_saltynx.h"
+ 
++// LSFG (shh-nx, Me 20/12/2026): weak de build khong LSFG van chay.
++extern "C" __attribute__((weak)) unsigned long long lsw_extra_presented(void);
++
+ #if REX_PLATFORM_SWITCH
+ 
+ #include <switch.h>
+@@ -765,7 +768,23 @@ void Beat(uint32_t width, uint32_t height) {
+   }
+ 
+   const uint64_t now = armGetSystemTick();
+-  if (g_tick_previous != 0) {
++  // LSFG-1S: khi co LSFG, ticks[] = khoang trung binh cua so khung DA HIEN (that + LSFG) trong cua so ~1 giay ->
++  // Status Monitor (ban sua) hien "that/hien thi"; truong fps moi giay van la khung that.
++  static uint64_t win_start = 0, win_real = 0, win_extra0 = 0;
++  const uint64_t extra_now = lsw_extra_presented ? lsw_extra_presented() : 0;
++  const uint64_t freq = armGetSystemTickFreq();
++  if (win_start == 0) { win_start = now; win_extra0 = extra_now; win_real = 0; }
++  else { ++win_real; }
++  if (extra_now != 0) {
++    if (now - win_start >= freq) {
++      const double sec = double(now - win_start) / double(freq);
++      const double shown = double(win_real + (extra_now - win_extra0)) / sec;
++      const uint32_t per = shown > 0.5 ? uint32_t(double(freq) / shown) : 0xFFFFFFFFu;
++      for (unsigned i = 0; i < 10; ++i) block->ticks[i] = per;
++      win_start = now; win_extra0 = extra_now; win_real = 0;
++    }
++    if (g_tick_previous != 0) { ++g_frames; block->frame_number = g_frames; }
++  } else if (g_tick_previous != 0) {
+     const uint64_t jump = now - g_tick_previous;
+     block->ticks[g_tick_pos] = uint32_t(jump > 0xFFFFFFFFull ? 0xFFFFFFFFull : jump);
+     g_tick_pos = (g_tick_pos + 1) % 10;
